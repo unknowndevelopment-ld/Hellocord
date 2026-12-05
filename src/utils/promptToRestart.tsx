@@ -5,7 +5,7 @@
  */
 
 import { ConfirmModalProps } from "@vencord/discord-types";
-import { ConfirmModal, openModal } from "@webpack/common";
+import { Alerts } from "@webpack/common";
 
 import { relaunch } from "./native";
 
@@ -20,24 +20,19 @@ export function promptToRestart(
         subtitle = "A restart is required to apply this change",
         confirmText = "Restart now",
         cancelText = "Later!",
-        ...props
-    }: Partial<ConfirmModalProps> = {}
+        children
+    }: Partial<Pick<ConfirmModalProps, "title" | "subtitle" | "confirmText" | "cancelText" | "children">> = {}
 ) {
     const onConfirm = type === "relaunch"
         ? relaunch
         : () => location.reload();
 
-    openModal(modalProps => (
-        <ConfirmModal
-            variant="primary"
-            {...modalProps}
-            {...props}
-
-            title={title}
-            subtitle={subtitle}
-            confirmText={confirmText}
-            cancelText={cancelText}
-            onConfirm={onConfirm}
-        />
-    ));
+    Alerts.show({
+        title,
+        body: <><p>{subtitle}</p>{children}</>,
+        confirmText,
+        cancelText,
+        confirmVariant: "primary",
+        onConfirm
+    });
 }
