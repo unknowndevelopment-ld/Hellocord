@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+import { showNotification } from "@api/Notifications";
 import { definePluginSettings } from "@api/Settings";
 import { Devs } from "@utils/constants";
 import { Logger } from "@utils/Logger";
@@ -1028,6 +1029,7 @@ async function showDuplicates() {
     const controller = new AbortController();
     duplicateScan = controller;
     duplicateProgress = "Scanning GIF pixels…";
+    showToast({ text: "Scanning GIFs in the background. You can close the picker." });
     scheduleScan();
     const entries = Object.entries(favoriteGifEntries()).map(([rawKey, gif]) => ({
         rawKey,
@@ -1049,27 +1051,33 @@ async function showDuplicates() {
         if (Object.keys(current).length !== entries.length || entries.some(entry => !current[entry.rawKey]
             || (current[entry.rawKey].src || entry.rawKey) !== entry.src
             || (Number(current[entry.rawKey].order) || 0) !== entry.order)) {
-            showToast({ text: "Favorites changed during the scan. Run it again." });
+            void showNotification({
+                title: "GIF scan stopped",
+                body: "Favorites changed during the scan. Open GIF Favorites and scan again."
+            });
             return;
         }
         duplicateGroups = groups.map(group => group.map((item, index) => ({
             ...item,
             duplicateRole: index === 0 ? "Keep" : "Duplicate"
         })));
-        if (skipped) showToast({ text: `Could not compare pixels for ${skipped} GIF${skipped === 1 ? "" : "s"}.${groups.length ? " Review the matches before removing them." : " No duplicates found among the GIFs checked."}` });
-        if (!groups.length) {
-            if (selectedCategory === DUPLICATES_CATEGORY) selectedCategory = null;
-            if (!skipped) showToast({ text: "No duplicate favorite GIFs found.", variant: "success" });
-        } else {
-            categoryQuery = "";
-            selectedCategory = DUPLICATES_CATEGORY;
-            if (clearFavoriteSearch()) window.setTimeout(processCards, 100);
-        }
+        const duplicateCount = groups.reduce((total, group) => total + group.length - 1, 0);
+        const summary = duplicateCount
+            ? `Found ${duplicateCount} duplicate GIF${duplicateCount === 1 ? "" : "s"}. Open GIF Favorites and select Duplicates to review them.`
+            : "No duplicate favorite GIFs found among the GIFs checked.";
+        void showNotification({
+            title: "GIF scan complete",
+            body: summary + (skipped ? ` Could not compare pixels for ${skipped} GIF${skipped === 1 ? "" : "s"}.` : "")
+        });
+        if (!groups.length && selectedCategory === DUPLICATES_CATEGORY) selectedCategory = null;
         processCards();
     } catch (error) {
         if (!controller.signal.aborted) {
             duplicateLogger.error("Could not scan GIF pixels", error);
-            showToast({ text: "Could not scan GIF pixels. Try again.", variant: "critical" });
+            void showNotification({
+                title: "GIF scan failed",
+                body: "Could not scan GIF pixels. Open GIF Favorites and try again."
+            });
         }
     } finally {
         if (duplicateScan === controller) {
@@ -1587,7 +1595,7 @@ function renderCategoryBar() {
         isolateInjectedInteraction(duplicates);
         duplicates.type = "button";
         duplicates.textContent = duplicateScan ? `${duplicateProgress} · Cancel` : duplicateGroups.length ? "Rescan Duplicates" : "Find Duplicates";
-        duplicates.title = "Compare animation pixels and show duplicate favorite GIFs side by side";
+        duplicates.title = "Scan animation pixels in the background. You can close the picker and return to review matches.";
         duplicates.style.cssText = "height:28px;padding:0 10px;border:1px solid var(--background-modifier-accent,rgba(255,255,255,.12));border-radius:6px;background:var(--background-secondary,#2b2d31);color:var(--text-normal,#dbdee1);font-size:12px;font-weight:600;cursor:pointer;transition:filter 120ms ease,transform 120ms ease;";
         addHoverEffect(duplicates);
         duplicates.addEventListener("click", () => void showDuplicates());
@@ -1900,12 +1908,8 @@ function processCards() {
     // the filter on leaving Favorites so the user isn't left with a blank GIF
     // search or a hidden back/navigation flow.
     if (!inFavorites) {
-        duplicateScan?.abort();
-        duplicateScan = null;
-        duplicateProgress = "";
         selectedCategory = null;
         categoryQuery = "";
-        duplicateGroups = [];
         restoreCategoryView();
         clearTemporaryHides(cards);
         return;
