@@ -6,8 +6,11 @@
 
 import { definePluginSettings } from "@api/Settings";
 import { Devs } from "@utils/constants";
+import { Logger } from "@utils/Logger";
 import definePlugin, { OptionType } from "@utils/types";
 import { showToast, UserSettingsActionCreators } from "@webpack/common";
+
+import { findDuplicateGroups } from "./duplicates";
 
 type Category = { id: string; name: string };
 type CategoryData = {
@@ -57,12 +60,18 @@ let nativeGifSelector: ((gif: { url: string; [key: string]: any; }) => void) | n
 let categoryQuery = "";
 let clearingFavoriteSearch = false;
 let duplicateGroups: DuplicateItem[][] = [];
+let duplicateScan: AbortController | null = null;
+let duplicateProgress = "";
+const duplicateLogger = new Logger("GIF Duplicate Finder");
 
 export function setGifCategoryFeature(feature: GifCategoryFeature, enabled: boolean) {
     if (enabled) enabledFeatures.add(feature);
     else enabledFeatures.delete(feature);
     if (feature === "mostUsed" && !enabled && selectedCategory === MOST_USED_CATEGORY) selectedCategory = null;
     if (feature === "duplicateFinder" && !enabled) {
+        duplicateScan?.abort();
+        duplicateScan = null;
+        duplicateProgress = "";
         duplicateGroups = [];
         if (selectedCategory === DUPLICATES_CATEGORY) selectedCategory = null;
     }
@@ -1011,59 +1020,69 @@ function categoryItems(categoryId: string, data: CategoryData, query = categoryQ
     });
 }
 
-function findDuplicateGroups(): DuplicateItem[][] {
-    const entries = Object.entries(favoriteGifEntries()).map(([rawKey, gif]: [string, any]) => ({
+async function showDuplicates() {
+    if (duplicateScan) {
+        duplicateScan.abort();
+        return;
+    }
+    const controller = new AbortController();
+    duplicateScan = controller;
+    duplicateProgress = "Scanning GIF pixels…";
+    scheduleScan();
+    const entries = Object.entries(favoriteGifEntries()).map(([rawKey, gif]) => ({
         rawKey,
         key: canonicalKey(rawKey),
-        media: canonicalKey(String(gif?.src || rawKey)),
         src: typeof gif?.src === "string" && gif.src ? gif.src : rawKey,
         format: Number(gif?.format) || 1,
         width: Number(gif?.width) || 0,
         height: Number(gif?.height) || 0,
         order: Number(gif?.order) || 0
     }));
-    const byMedia = new Map<string, typeof entries>();
-    for (const entry of entries) {
-        const group = byMedia.get(entry.media) || [];
-        group.push(entry);
-        byMedia.set(entry.media, group);
-    }
-    return [...byMedia.values()]
-        .filter(group => group.length > 1)
-        .map(group => group
-            .sort((a, b) => b.order - a.order)
-            .map((item, index) => ({
-                rawKey: item.rawKey,
-                key: item.key,
-                src: item.src,
-                format: item.format,
-                width: item.width,
-                height: item.height,
-                order: item.order,
-                duplicateRole: index === 0 ? "Keep" as const : "Duplicate" as const
-            })));
-}
-
-function showDuplicates() {
-    duplicateGroups = findDuplicateGroups();
-    const duplicateCount = duplicateGroups.reduce((total, group) => total + group.length - 1, 0);
-    if (!duplicateCount) {
-        if (selectedCategory === DUPLICATES_CATEGORY) selectedCategory = null;
-        showToast({ text: "No duplicate favorite GIFs found", variant: "success" } as any);
+    try {
+        const { groups, skipped } = await findDuplicateGroups(entries, controller.signal, (completed, total) => {
+            if (controller.signal.aborted) return;
+            duplicateProgress = `Scanned ${completed}/${total} GIFs`;
+            scheduleScan();
+        });
+        controller.signal.throwIfAborted();
+        const current = favoriteGifEntries();
+        if (Object.keys(current).length !== entries.length || entries.some(entry => !current[entry.rawKey]
+            || (current[entry.rawKey].src || entry.rawKey) !== entry.src
+            || (Number(current[entry.rawKey].order) || 0) !== entry.order)) {
+            showToast({ text: "Favorites changed during the scan. Run it again." });
+            return;
+        }
+        duplicateGroups = groups.map(group => group.map((item, index) => ({
+            ...item,
+            duplicateRole: index === 0 ? "Keep" : "Duplicate"
+        })));
+        if (skipped) showToast({ text: `Could not compare pixels for ${skipped} GIF${skipped === 1 ? "" : "s"}.${groups.length ? " Review the matches before removing them." : " No duplicates found among the GIFs checked."}` });
+        if (!groups.length) {
+            if (selectedCategory === DUPLICATES_CATEGORY) selectedCategory = null;
+            if (!skipped) showToast({ text: "No duplicate favorite GIFs found.", variant: "success" });
+        } else {
+            categoryQuery = "";
+            selectedCategory = DUPLICATES_CATEGORY;
+            if (clearFavoriteSearch()) window.setTimeout(processCards, 100);
+        }
         processCards();
-        scheduleScan();
-        return;
+    } catch (error) {
+        if (!controller.signal.aborted) {
+            duplicateLogger.error("Could not scan GIF pixels", error);
+            showToast({ text: "Could not scan GIF pixels. Try again.", variant: "critical" });
+        }
+    } finally {
+        if (duplicateScan === controller) {
+            duplicateScan = null;
+            duplicateProgress = "";
+            scheduleScan();
+        }
     }
-
-    categoryQuery = "";
-    selectedCategory = DUPLICATES_CATEGORY;
-    if (clearFavoriteSearch()) window.setTimeout(processCards, 100);
-    else processCards();
-    scheduleScan();
 }
 
 async function removeFoundDuplicates() {
-    const groups = duplicateGroups.length ? duplicateGroups : findDuplicateGroups();
+    if (duplicateScan) return;
+    const groups = duplicateGroups;
     const duplicateCount = groups.reduce((total, group) => total + group.length - 1, 0);
     if (!duplicateCount) return;
     if (!window.confirm(`Found ${duplicateCount} duplicate GIF${duplicateCount === 1 ? "" : "s"} in ${groups.length} group${groups.length === 1 ? "" : "s"}. Remove duplicates and keep the newest copy?`)) return;
@@ -1094,14 +1113,19 @@ async function removeFoundDuplicates() {
     }
 
     const store = getFavoriteStore();
-    await store.updateAsync("favoriteGifs", (draft: any) => {
+    let removed = false;
+    await store.updateAsync("favoriteGifs", (draft: { gifs?: Record<string, { src?: string; order?: number; }>; }) => {
+        if (groups.some(group => group.some(entry => !draft.gifs?.[entry.rawKey]
+            || (draft.gifs[entry.rawKey].src || entry.rawKey) !== entry.src
+            || (Number(draft.gifs[entry.rawKey].order) || 0) !== entry.order))) return;
         for (const rawKey of removals) delete draft.gifs?.[rawKey];
+        removed = true;
     }, 0);
-    saveData(data);
+    if (removed) saveData(data);
     duplicateGroups = [];
     selectedCategory = null;
     scheduleScan();
-    showToast({ text: `Removed ${duplicateCount} duplicate GIF${duplicateCount === 1 ? "" : "s"}`, variant: "success" } as any);
+    showToast({ text: removed ? `Removed ${duplicateCount} duplicate GIF${duplicateCount === 1 ? "" : "s"}.` : "Favorites changed. Scan for duplicates again.", variant: removed ? "success" : "default" });
 }
 
 /**
@@ -1417,7 +1441,8 @@ function renderCategoryBar() {
         categories: data.categories,
         selectedCategory,
         features: [...enabledFeatures].sort(),
-        duplicates: duplicateGroups.map(group => group.map(item => item.rawKey))
+        duplicates: duplicateGroups.map(group => group.map(item => item.rawKey)),
+        duplicateProgress
     });
     const existingBar = existingBars[0];
     if (existingBar?.dataset.renderKey === renderKey) return;
@@ -1561,14 +1586,14 @@ function renderCategoryBar() {
         const duplicates = document.createElement("button");
         isolateInjectedInteraction(duplicates);
         duplicates.type = "button";
-        duplicates.textContent = duplicateGroups.length ? "Rescan Duplicates" : "Find Duplicates";
-        duplicates.title = "Find duplicate favorite GIFs and show them side by side";
+        duplicates.textContent = duplicateScan ? `${duplicateProgress} · Cancel` : duplicateGroups.length ? "Rescan Duplicates" : "Find Duplicates";
+        duplicates.title = "Compare animation pixels and show duplicate favorite GIFs side by side";
         duplicates.style.cssText = "height:28px;padding:0 10px;border:1px solid var(--background-modifier-accent,rgba(255,255,255,.12));border-radius:6px;background:var(--background-secondary,#2b2d31);color:var(--text-normal,#dbdee1);font-size:12px;font-weight:600;cursor:pointer;transition:filter 120ms ease,transform 120ms ease;";
         addHoverEffect(duplicates);
-        duplicates.addEventListener("click", showDuplicates);
+        duplicates.addEventListener("click", () => void showDuplicates());
         actionRow.append(duplicates);
 
-        if (selectedCategory === DUPLICATES_CATEGORY && duplicateGroups.length) {
+        if (selectedCategory === DUPLICATES_CATEGORY && duplicateGroups.length && !duplicateScan) {
             const remove = document.createElement("button");
             isolateInjectedInteraction(remove);
             remove.type = "button";
@@ -1623,7 +1648,12 @@ function renderCategoryView(content: HTMLElement, categoryId: string, data: Cate
         categoryViewObserver.observe(results);
     }
 
-    const matches = categoryItems(categoryId, data);
+    const categoryMatches = categoryItems(categoryId, data);
+    const matchedKeys = new Set(categoryMatches.map(item => item.key));
+    const matches = categoryId === DUPLICATES_CATEGORY
+        ? duplicateGroups.filter(group => group.some(item => matchedKeys.has(item.key)))
+            .flatMap(group => group.slice(1).flatMap(item => [group[0], item]))
+        : categoryMatches;
 
     // Reuse Discord's GIF result scroller so its themed scrollbar and wheel
     // handling stay native. Keep the virtualizer mounted (but invisible) so
@@ -1870,6 +1900,9 @@ function processCards() {
     // the filter on leaving Favorites so the user isn't left with a blank GIF
     // search or a hidden back/navigation flow.
     if (!inFavorites) {
+        duplicateScan?.abort();
+        duplicateScan = null;
+        duplicateProgress = "";
         selectedCategory = null;
         categoryQuery = "";
         duplicateGroups = [];
@@ -2005,6 +2038,9 @@ export default definePlugin({
         observer.observe(document.body, { childList: true, subtree: true });
     },
     stop() {
+        duplicateScan?.abort();
+        duplicateScan = null;
+        duplicateProgress = "";
         nativeGifSelector = null;
         observer?.disconnect();
         observer = null;

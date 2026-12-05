@@ -10,7 +10,7 @@ import definePlugin from "@utils/types";
 
 export default definePlugin({
     name: "GIF Duplicate Finder",
-    description: "Finds duplicate favorite GIFs and safely keeps the newest copy.",
+    description: "Compares animation pixels to find duplicate favorite GIFs and keep the newest copy.",
     authors: [Devs.UnknownDevelopment],
     tags: ["Emotes", "Utility"],
     dependencies: ["GIF Categories"],
