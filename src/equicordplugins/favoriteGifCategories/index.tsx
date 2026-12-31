@@ -361,7 +361,8 @@ async function importBackup(file: File) {
                         src,
                         width: Number(item.width) || 0,
                         height: Number(item.height) || 0,
-                        order: ++order
+                        order: ++order,
+                        categoryIds: []
                     };
                     actualKeyByImportedKey.set(item.key, key);
                     added++;

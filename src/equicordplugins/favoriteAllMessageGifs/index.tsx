@@ -200,6 +200,7 @@ async function favoriteAll(messageEl: HTMLElement) {
                 width: media.width,
                 height: media.height,
                 order: ++order,
+                categoryIds: [],
             };
         }
     }, 0);
